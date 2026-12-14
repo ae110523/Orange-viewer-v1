@@ -47,7 +47,7 @@ status = {
 
 
 def prepare_image(image_data, fps):
-    """Decode a camera frame, optionally detect objects, and add labels."""
+    """Decode, resize, detect citrus, and prepare a display frame."""
     image = cv2.imdecode(
         np.frombuffer(image_data, dtype=np.uint8),
         cv2.IMREAD_COLOR,
@@ -70,10 +70,19 @@ def prepare_image(image_data, fps):
         f"{width} x {height}",
     )
 
+    # Reduce the work needed for drawing and JPEG encoding.
+    if width > 640:
+        display_height = max(1, round(height * 640 / width))
+        image = cv2.resize(
+            image,
+            (640, display_height),
+            interpolation=cv2.INTER_AREA,
+        )
+
     if model is not None:
         results = model(
             image,
-            imgsz=320,
+            imgsz=256,
             verbose=True,
         )
         image = results[0].plot()
@@ -81,19 +90,19 @@ def prepare_image(image_data, fps):
     cv2.putText(
         image,
         f"FPS: {fps:.1f}",
-        (20, 40),
+        (15, 30),
         cv2.FONT_HERSHEY_SIMPLEX,
-        1,
+        0.7,
         (0, 0, 255),
         2,
     )
 
     cv2.putText(
         image,
-        f"Resolution: {resolution}",
-        (20, 80),
+        f"Camera resolution: {resolution}",
+        (15, 60),
         cv2.FONT_HERSHEY_SIMPLEX,
-        1,
+        0.6,
         (0, 255, 0),
         2,
     )
@@ -111,7 +120,7 @@ def prepare_image(image_data, fps):
 
 
 async def camera_loop():
-    """Receive and process camera frames for all connected viewers."""
+    """Receive and process frames for all connected viewers."""
     global latest_frame, frame_number
 
     while True:
@@ -140,8 +149,7 @@ async def camera_loop():
 
                 previous_time = current_time
 
-                # Run image processing outside the server's event loop.
-                # run_in_executor supports the Brain's Python 3.8.
+                # Compatible with Python 3.8.
                 jpeg = await loop.run_in_executor(
                     None,
                     prepare_image,
@@ -172,10 +180,9 @@ async def camera_loop():
 
 @asynccontextmanager
 async def lifespan(app):
-    """Initialize the model and camera when the server starts."""
+    """Initialize the camera and optional model."""
     global model, frame_ready, latest_frame, frame_number
 
-    # Create the condition inside the running event loop for Python 3.8.
     frame_ready = asyncio.Condition()
     latest_frame = None
     frame_number = 0
@@ -220,7 +227,7 @@ async def get_status():
 
 
 async def video_frames():
-    """Stream the latest processed frames as multipart JPEG images."""
+    """Send each new processed frame to the browser."""
     last_number = -1
 
     while True:
@@ -254,7 +261,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
 
     # Accepted for compatibility with the template launcher.
-    # Camera settings come from Camera_test.json.
+    # Camera settings are read from Camera_test.json.
     parser.add_argument("--config", type=Path)
 
     parser.add_argument(
@@ -263,7 +270,7 @@ if __name__ == "__main__":
         default=8042,
     )
 
-    # Accepted for compatibility; this app serves the built interface.
+    # Accepted for compatibility; the built interface is served below.
     parser.add_argument(
         "--debug",
         action="store_true",
