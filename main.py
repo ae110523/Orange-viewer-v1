@@ -71,7 +71,11 @@ def prepare_image(image_data, fps):
     )
 
     if model is not None:
-        results = model(image, verbose=False)
+        results = model(
+            image,
+            imgsz=320,
+            verbose=True,
+        )
         image = results[0].plot()
 
     cv2.putText(
