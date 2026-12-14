@@ -11,147 +11,234 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
 from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Optional
+import time
 
+import cv2
+import numpy as np
 import uvicorn
-from farm_ng.core.event_client_manager import (
-    EventClient,
-    EventClientSubscriptionManager,
-)
-from farm_ng.core.event_service_pb2 import EventServiceConfigList
-from farm_ng.core.event_service_pb2 import SubscribeRequest
-from farm_ng.core.events_file_reader import proto_from_json_file
-from farm_ng.core.uri_pb2 import Uri
+
 from fastapi import FastAPI
-from fastapi import WebSocket
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from google.protobuf.json_format import MessageToJson
 
-app = FastAPI()
-
-@app.on_event("startup")
-async def startup_event():
-    print("Initializing App...")
-    asyncio.create_task(event_manager.update_subscriptions())
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Allows all origins
-    allow_credentials=True,
-    allow_methods=["*"],  # Allows all methods
-    allow_headers=["*"],  # Allows all headers
-)
-
-# to store the events clients
-clients: dict[str, EventClient] = {}
+from farm_ng.core.event_client import EventClient
+from farm_ng.core.event_service_pb2 import EventServiceConfig
+from farm_ng.core.events_file_reader import proto_from_json_file
 
 
-@app.get("/list_uris")
-async def list_uris() -> JSONResponse:
-    """Return all the uris from the event manager."""
-    all_uris_list: EventServiceConfigList = event_manager.get_all_uris_config_list(
-        config_name="all_subscription_uris"
+ROOT = Path(__file__).resolve().parent
+
+latest_frame = None
+frame_number = 0
+frame_ready = asyncio.Condition()
+model = None
+
+status = {
+    "connected": False,
+    "detection_enabled": False,
+    "error": "",
+}
+
+
+def prepare_image(image_data, fps):
+    """Use the image-processing logic from your camera script."""
+    image = cv2.imdecode(
+        np.frombuffer(image_data, dtype=np.uint8),
+        cv2.IMREAD_COLOR,
     )
 
-    all_uris = {}
-    for config in all_uris_list.configs:
-        if config.name == "all_subscription_uris":
-            for subscription in config.subscriptions:
-                uri = subscription.uri
-                # service_name is formatted as "service_name=gps", so we split on "=" and take the last [1] part of it.
-                service_name = uri.query.split("=")[1]
-                key = f"{service_name}{uri.path}"
-                value = {
-                    "scheme": "protobuf",
-                    "authority": config.host,
-                    "path": uri.path,
-                    "query": uri.query,
-                }
-                all_uris[key] = value
+    if image is None:
+        return None
 
-    return JSONResponse(content=dict(sorted(all_uris.items())), status_code=200)
+    height, width = image.shape[:2]
 
+    resolutions = {
+        (3840, 2160): "4K UHD",
+        (1920, 1080): "1080p Full HD",
+        (1280, 720): "720p HD",
+        (640, 480): "VGA",
+    }
 
-@app.websocket("/subscribe/{service_name}/{uri_path:path}")
-@app.websocket("/subscribe/{service_name}/{sub_service_name}/{uri_path:path}")
-async def subscribe(
-    websocket: WebSocket,
-    service_name: str,
-    uri_path: str,
-    sub_service_name: Optional[str] = None,
-    every_n: int = 1
-):
-    """Coroutine to subscribe to an event service via websocket.
-    
-    Args:
-        websocket (WebSocket): the websocket connection
-        service_name (str): the name of the event service
-        uri_path (str): the uri path to subscribe to
-        sub_service_name (str, optional): the sub service name, if any
-        every_n (int, optional): the frequency to receive events. Defaults to 1.
-    
-    Usage:
-        ws = new WebSocket("ws://localhost:8042/subscribe/gps/pvt")
-        ws = new WebSocket("ws://localhost:8042/subscribe/oak/0/imu")
-    """
-
-    full_service_name = f"{service_name}/{sub_service_name}" if sub_service_name else service_name
-
-    client: EventClient = (
-        event_manager.clients[full_service_name]
-        if full_service_name not in ["gps", "oak/0", "oak/1", "oak/2", "oak/3"]
-        else event_manager.clients["amiga"]
+    resolution = resolutions.get(
+        (width, height),
+        f"{width} x {height}",
     )
 
-    await websocket.accept()
+    # Run your model when a model file is supplied at startup.
+    if model is not None:
+        results = model(image, verbose=False)
+        image = results[0].plot()
 
-    async for _, msg in client.subscribe(
-        SubscribeRequest(
-            uri=Uri(path=f"/{uri_path}", query=f"service_name={full_service_name}"),
-            every_n=every_n,
-        ),
-        decode=True,
-    ):
-        await websocket.send_json(MessageToJson(msg))
+    cv2.putText(
+        image,
+        f"FPS: {fps:.1f}",
+        (20, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1,
+        (0, 0, 255),
+        2,
+    )
 
-    await websocket.close()
+    cv2.putText(
+        image,
+        f"Resolution: {resolution}",
+        (20, 80),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1,
+        (0, 255, 0),
+        2,
+    )
+
+    success, encoded = cv2.imencode(
+        ".jpg",
+        image,
+        [cv2.IMWRITE_JPEG_QUALITY, 80],
+    )
+
+    return encoded.tobytes() if success else None
+
+
+async def camera_loop():
+    global latest_frame, frame_number
+
+    while True:
+        try:
+            print("Connecting to Amiga camera...", flush=True)
+
+            config = proto_from_json_file(
+                ROOT / "Camera_test.json",
+                EventServiceConfig(),
+            )
+
+            previous_time = None
+
+            async for event, message in EventClient(config).subscribe(
+                config.subscriptions[0],
+                decode=True,
+            ):
+                current_time = time.perf_counter()
+
+                fps = (
+                    1.0 / max(current_time - previous_time, 0.000001)
+                    if previous_time is not None
+                    else 0.0
+                )
+
+                previous_time = current_time
+
+                # Process images without blocking the app's web server.
+                jpeg = await asyncio.to_thread(
+                    prepare_image,
+                    message.image_data,
+                    fps,
+                )
+
+                if jpeg is None:
+                    continue
+
+                async with frame_ready:
+                    latest_frame = jpeg
+                    frame_number += 1
+                    status["connected"] = True
+                    status["error"] = ""
+                    frame_ready.notify_all()
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+            status["error"] = str(exc)
+            print(f"Camera error: {exc}", flush=True)
+
+        status["connected"] = False
+        await asyncio.sleep(2)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    global model
+
+    if args.model is not None:
+        from ultralytics import YOLO
+
+        print("Loading detection model...", flush=True)
+        model = await asyncio.to_thread(YOLO, str(args.model))
+        status["detection_enabled"] = True
+
+    camera_task = asyncio.create_task(camera_loop())
+
+    try:
+        yield
+    finally:
+        camera_task.cancel()
+
+        with suppress(asyncio.CancelledError):
+            await camera_task
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/api/status")
+async def get_status():
+    return status
+
+
+async def video_frames():
+    last_number = -1
+
+    while True:
+        async with frame_ready:
+            await frame_ready.wait_for(
+                lambda: latest_frame is not None
+                and frame_number != last_number
+            )
+
+            jpeg = latest_frame
+            last_number = frame_number
+
+        yield (
+            b"--frame\r\n"
+            b"Content-Type: image/jpeg\r\n\r\n"
+            + jpeg
+            + b"\r\n"
+        )
+
+
+@app.get("/api/video")
+async def video():
+    return StreamingResponse(
+        video_frames(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-store"},
+    )
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=Path, required=True, help="config file")
-    parser.add_argument("--port", type=int, default=8042, help="port to run the server")
-    parser.add_argument("--debug", action="store_true", help="debug mode")
+
+    # Retained for compatibility with the template launcher command.
+    # Camera settings are read from Camera_test.json instead.
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--port", type=int, default=8042)
+    parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--model", type=Path)
+
     args = parser.parse_args()
 
-    # NOTE: we only serve the react app in debug mode
-    if not args.debug:
-        react_build_directory = Path(__file__).parent / "ts" / "dist"
+    build_directory = ROOT / "ts" / "dist"
 
+    if build_directory.exists():
         app.mount(
             "/",
-            StaticFiles(directory=str(react_build_directory.resolve()), html=True),
+            StaticFiles(directory=build_directory, html=True),
         )
 
-    # config with all the configs
-    base_config_list: EventServiceConfigList = proto_from_json_file(
-        args.config, EventServiceConfigList()
-    )
-
-    # filter out services to pass to the events client manager
-    service_config_list = EventServiceConfigList()
-    for config in base_config_list.configs:
-        if config.port == 0:
-            continue
-        service_config_list.configs.append(config)
-
-    event_manager = EventClientSubscriptionManager(config_list=service_config_list)
-
-    # run the server
-    uvicorn.run(app, host="0.0.0.0", port=args.port)  # noqa: S104
+    uvicorn.run(app, host="0.0.0.0", port=args.port)
