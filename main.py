@@ -83,7 +83,7 @@ def prepare_image(image_data, fps):
         results = model(
             image,
             imgsz=256,
-            verbose=True,
+            verbose=False,
         )
         image = results[0].plot()
 
