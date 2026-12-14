@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 from __future__ import annotations
 
 import argparse
@@ -37,7 +36,7 @@ ROOT = Path(__file__).resolve().parent
 
 latest_frame = None
 frame_number = 0
-frame_ready = asyncio.Condition()
+frame_ready = None
 model = None
 
 status = {
@@ -48,7 +47,7 @@ status = {
 
 
 def prepare_image(image_data, fps):
-    """Use the image-processing logic from your camera script."""
+    """Decode a camera frame, optionally detect objects, and add labels."""
     image = cv2.imdecode(
         np.frombuffer(image_data, dtype=np.uint8),
         cv2.IMREAD_COLOR,
@@ -71,7 +70,6 @@ def prepare_image(image_data, fps):
         f"{width} x {height}",
     )
 
-    # Run your model when a model file is supplied at startup.
     if model is not None:
         results = model(image, verbose=False)
         image = results[0].plot()
@@ -102,10 +100,14 @@ def prepare_image(image_data, fps):
         [cv2.IMWRITE_JPEG_QUALITY, 80],
     )
 
-    return encoded.tobytes() if success else None
+    if not success:
+        return None
+
+    return encoded.tobytes()
 
 
 async def camera_loop():
+    """Receive and process camera frames for all connected viewers."""
     global latest_frame, frame_number
 
     while True:
@@ -118,23 +120,26 @@ async def camera_loop():
             )
 
             previous_time = None
+            loop = asyncio.get_running_loop()
 
-            async for event, message in EventClient(config).subscribe(
+            async for _, message in EventClient(config).subscribe(
                 config.subscriptions[0],
                 decode=True,
             ):
                 current_time = time.perf_counter()
 
-                fps = (
-                    1.0 / max(current_time - previous_time, 0.000001)
-                    if previous_time is not None
-                    else 0.0
-                )
+                if previous_time is None:
+                    fps = 0.0
+                else:
+                    elapsed = current_time - previous_time
+                    fps = 1.0 / max(elapsed, 0.000001)
 
                 previous_time = current_time
 
-                # Process images without blocking the app's web server.
-                jpeg = await asyncio.to_thread(
+                # Run image processing outside the server's event loop.
+                # run_in_executor supports the Brain's Python 3.8.
+                jpeg = await loop.run_in_executor(
+                    None,
                     prepare_image,
                     message.image_data,
                     fps,
@@ -163,13 +168,30 @@ async def camera_loop():
 
 @asynccontextmanager
 async def lifespan(app):
-    global model
+    """Initialize the model and camera when the server starts."""
+    global model, frame_ready, latest_frame, frame_number
+
+    # Create the condition inside the running event loop for Python 3.8.
+    frame_ready = asyncio.Condition()
+    latest_frame = None
+    frame_number = 0
+    model = None
+
+    status["connected"] = False
+    status["detection_enabled"] = False
+    status["error"] = ""
 
     if args.model is not None:
         from ultralytics import YOLO
 
         print("Loading detection model...", flush=True)
-        model = await asyncio.to_thread(YOLO, str(args.model))
+
+        model = await asyncio.get_running_loop().run_in_executor(
+            None,
+            YOLO,
+            str(args.model),
+        )
+
         status["detection_enabled"] = True
 
     camera_task = asyncio.create_task(camera_loop())
@@ -182,6 +204,8 @@ async def lifespan(app):
         with suppress(asyncio.CancelledError):
             await camera_task
 
+        status["connected"] = False
+
 
 app = FastAPI(lifespan=lifespan)
 
@@ -192,6 +216,7 @@ async def get_status():
 
 
 async def video_frames():
+    """Stream the latest processed frames as multipart JPEG images."""
     last_number = -1
 
     while True:
@@ -224,12 +249,27 @@ async def video():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
 
-    # Retained for compatibility with the template launcher command.
-    # Camera settings are read from Camera_test.json instead.
+    # Accepted for compatibility with the template launcher.
+    # Camera settings come from Camera_test.json.
     parser.add_argument("--config", type=Path)
-    parser.add_argument("--port", type=int, default=8042)
-    parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--model", type=Path)
+
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8042,
+    )
+
+    # Accepted for compatibility; this app serves the built interface.
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+    )
+
+    parser.add_argument(
+        "--model",
+        type=Path,
+        help="Optional path to your YOLO .pt model",
+    )
 
     args = parser.parse_args()
 
@@ -238,7 +278,14 @@ if __name__ == "__main__":
     if build_directory.exists():
         app.mount(
             "/",
-            StaticFiles(directory=build_directory, html=True),
+            StaticFiles(
+                directory=str(build_directory),
+                html=True,
+            ),
         )
 
-    uvicorn.run(app, host="0.0.0.0", port=args.port)
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=args.port,
+    )
