@@ -1,15 +1,16 @@
 {
   "services": {
-    "example-app": {
-      "name": "example-app",
+    "orange-viewer": {
+      "name": "orange-viewer",
       "type": "app",
-      "exec_cmd": "/mnt/managed_home/farm-ng-user-YOUR_USER_HERE/amiga-app-template/venv/bin/python3 /mnt/managed_home/farm-ng-user-YOUR_USER_HERE/amiga-app-template/main.py",
+      "exec_cmd": "/mnt/managed_home/farm-ng-user-aaron-e110523/Orange-viewer-v1/venv/bin/python3 /mnt/managed_home/farm-ng-user-aaron-e110523/Orange-viewer-v1/main.py",
       "args": [
-        "--config /mnt/managed_home/farm-ng-user-YOUR_USER_HERE/amiga-app-template/config.json", "--port 8042"
+        "--port",
+        "8042"
       ],
       "autostart": true,
       "app_route": "8042",
-      "display_name": "Monitor App"
+      "display_name": "Orange Viewer"
     }
   }
 }
