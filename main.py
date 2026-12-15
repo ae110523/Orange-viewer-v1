@@ -24,6 +24,7 @@ import numpy as np
 import uvicorn
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -42,7 +43,6 @@ BOX_MAX_AGE = 1.0
 
 class CameraState:
     def __init__(self):
-        # Created during app startup inside the running event loop.
         self.raw_ready = asyncio.Condition()
         self.video_ready = asyncio.Condition()
 
@@ -97,28 +97,26 @@ def detect_objects(image_data):
     """Run YOLO separately from the video display."""
     image, _ = decode_image(image_data)
 
-    results = state.model(
+    result = state.model(
         image,
         imgsz=MODEL_IMAGE_SIZE,
         verbose=False,
-    )
+    )[0]
 
-    result = results[0]
     boxes = []
 
     if result.boxes is not None:
-        coordinates = result.boxes.xyxyn.cpu().tolist()
+        all_coordinates = result.boxes.xyxyn.cpu().tolist()
         confidences = result.boxes.conf.cpu().tolist()
         classes = result.boxes.cls.cpu().tolist()
 
         for coordinates, confidence, class_id in zip(
-            coordinates,
+            all_coordinates,
             confidences,
             classes,
         ):
             label = result.names[int(class_id)]
 
-            # Normalized coordinates work with the display image.
             boxes.append(
                 (coordinates, label, float(confidence))
             )
@@ -134,7 +132,7 @@ def render_image(
     detection_fps,
     detection_enabled,
 ):
-    """Draw recent detections onto a newer video frame."""
+    """Draw recent detections onto the current video frame."""
     image, resolution = decode_image(image_data)
 
     height, width = image.shape[:2]
@@ -185,28 +183,24 @@ def render_image(
         f"Camera resolution: {resolution}",
     ]
 
+    # Solid background improves status text readability.
+    cv2.rectangle(
+        image,
+        (0, 0),
+        (width - 1, min(95, height - 1)),
+        (0, 0, 0),
+        thickness=-1,
+    )
+
     for index, text in enumerate(lines):
-        position = (12, 25 + index * 25)
-
-        # Dark outline keeps text readable over bright images.
         cv2.putText(
             image,
             text,
-            position,
+            (12, 27 + index * 28),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (0, 0, 0),
-            3,
-        )
-
-        cv2.putText(
-            image,
-            text,
-            position,
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
+            0.65,
             (255, 255, 255),
-            1,
+            2,
         )
 
     success, encoded = cv2.imencode(
@@ -237,7 +231,7 @@ async def newest_camera_frame(last_number):
 
 
 async def camera_loop():
-    """Receive camera messages without waiting for YOLO."""
+    """Receive camera messages without waiting for detection."""
     while True:
         try:
             print("Connecting to Amiga camera...", flush=True)
@@ -273,7 +267,7 @@ async def camera_loop():
 
 
 async def detection_loop():
-    """Process the newest available frame after each detection."""
+    """Run detection on the newest available camera frame."""
     last_number = -1
     loop = asyncio.get_running_loop()
 
@@ -293,7 +287,6 @@ async def detection_loop():
 
             elapsed = time.perf_counter() - started
 
-            # Publish completed results together in the event loop.
             state.boxes = boxes
             state.box_source_time = received_at
             state.detection_fps = 1.0 / max(elapsed, 0.000001)
@@ -312,7 +305,7 @@ async def detection_loop():
 
 
 async def display_loop():
-    """Create video frames independently of detection."""
+    """Prepare video independently of detection."""
     last_number = -1
     previous_time = None
     loop = asyncio.get_running_loop()
@@ -359,7 +352,6 @@ async def display_loop():
             print(f"Display error: {exc}", flush=True)
             await asyncio.sleep(1)
 
-        # Limit display work so it leaves resources for detection.
         elapsed = time.perf_counter() - started
 
         await asyncio.sleep(
@@ -371,6 +363,7 @@ async def display_loop():
 async def lifespan(app):
     global state
 
+    # Create asyncio conditions inside the running event loop.
     state = CameraState()
 
     if args.model is not None:
@@ -405,6 +398,14 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan)
+
+# Allow the launcher to access this app from a different port.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/api/status")
@@ -449,11 +450,16 @@ async def video():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
 
-    # Retained for compatibility with the template launcher.
+    # Accepted for compatibility with the template launcher.
+    # Camera settings come from Camera_test.json.
     parser.add_argument("--config", type=Path)
     parser.add_argument("--debug", action="store_true")
 
-    parser.add_argument("--port", type=int, default=8042)
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8042,
+    )
 
     parser.add_argument(
         "--model",
