@@ -6,7 +6,9 @@
       "exec_cmd": "/mnt/managed_home/farm-ng-user-aaron-e110523/Orange-viewer-v1/venv/bin/python3 /mnt/managed_home/farm-ng-user-aaron-e110523/Orange-viewer-v1/main.py",
       "args": [
         "--port",
-        "8042"
+        "8042",
+        "--model",
+        "/mnt/managed_home/farm-ng-user-aaron-e110523/Orange-viewer-v1/weights_v5.pt"
       ],
       "autostart": true,
       "app_route": "8042",
